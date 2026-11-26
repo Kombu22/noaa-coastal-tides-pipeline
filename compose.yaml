@@ -1,0 +1,97 @@
+name: noaa-coastal-tides-pipeline
+
+x-airflow: &airflow
+  build: .
+  image: noaa-coastal-tides-airflow:3.4.0
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: 'true'
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-api:8080/execution/
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg://airflow:${AIRFLOW_DB_PASSWORD:?Copy .env.example to .env}@airflow-db/airflow
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?Set AIRFLOW_JWT_SECRET}
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_API_SECRET_KEY:?Set AIRFLOW_API_SECRET_KEY}
+    WAREHOUSE_PASSWORD: ${WAREHOUSE_PASSWORD:?Set WAREHOUSE_PASSWORD}
+  volumes:
+    - ./dags:/opt/airflow/dags:ro
+    - ./dbt:/opt/airflow/dbt
+  depends_on: &airflow-deps
+    airflow-db:
+      condition: service_healthy
+    warehouse:
+      condition: service_healthy
+
+services:
+  airflow-db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_DB: airflow
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD}
+    volumes:
+      - airflow-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow", "-d", "airflow"]
+      interval: 5s
+      retries: 12
+
+  warehouse:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: tides
+      POSTGRES_DB: tides
+      POSTGRES_PASSWORD: ${WAREHOUSE_PASSWORD}
+    volumes:
+      - warehouse-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "tides", "-d", "tides"]
+      interval: 5s
+      retries: 12
+
+  airflow-init:
+    <<: *airflow
+    command: db migrate
+
+  airflow-api:
+    <<: *airflow
+    command: api-server
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      <<: *airflow-deps
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow
+    command: scheduler
+    depends_on:
+      <<: *airflow-deps
+      airflow-init:
+        condition: service_completed_successfully
+      airflow-api:
+        condition: service_started
+
+  airflow-dag-processor:
+    <<: *airflow
+    command: dag-processor
+    depends_on:
+      <<: *airflow-deps
+      airflow-init:
+        condition: service_completed_successfully
+
+  dbt:
+    <<: *airflow
+    profiles: ["cli"]
+    entrypoint: ["/opt/dbt_venv/bin/dbt"]
+    working_dir: /opt/airflow/dbt
+    environment:
+      DBT_PROFILES_DIR: /opt/airflow/dbt
+      WAREHOUSE_PASSWORD: ${WAREHOUSE_PASSWORD}
+    depends_on:
+      warehouse:
+        condition: service_healthy
+
+volumes:
+  airflow-data:
+  warehouse-data:

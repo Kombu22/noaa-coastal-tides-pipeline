@@ -1,0 +1,12 @@
+tides:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: warehouse
+      port: 5432
+      dbname: tides
+      user: tides
+      password: "{{ env_var('WAREHOUSE_PASSWORD') }}"
+      schema: dev_tides
+      threads: 1

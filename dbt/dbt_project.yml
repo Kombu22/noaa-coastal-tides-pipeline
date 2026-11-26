@@ -1,0 +1,8 @@
+name: tides
+version: "1.0.0"
+config-version: 2
+profile: tides
+model-paths: ["models"]
+models:
+  tides:
+    +materialized: view
