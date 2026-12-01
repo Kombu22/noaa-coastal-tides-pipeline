@@ -62,6 +62,16 @@ Esperamos una fila con `ready = 1`. Como la CLI y el DAG construyen la misma vis
 
 `docker compose down` detiene el entorno y conserva los datos. Si el puerto 8080 está ocupado por la demo, podés detener esa demo o cambiar el puerto del host en `compose.yaml`.
 
+## Tests unitarios
+
+Desde la raíz del repo, ejecutá:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Los tests verifican la grilla UTC y la detección de huecos, duplicados y marcas fuera de la grilla con datos de prueba. No requieren Docker, credenciales, dependencias externas ni acceso a NOAA. GitHub Actions ejecuta el mismo comando en cada pull request.
+
 ## Archivos
 
 - `compose.yaml` levanta los servicios y define la red y los volúmenes.
