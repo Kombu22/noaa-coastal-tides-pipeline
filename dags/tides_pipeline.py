@@ -4,6 +4,7 @@ from subprocess import run
 from sys import executable
 
 from airflow.providers.standard.operators.empty import EmptyOperator
+from airflow.timetables.interval import CronDataIntervalTimetable
 from airflow.sdk import dag, get_current_context, task
 from cosmos import DbtTaskGroup, ExecutionConfig, ProfileConfig, ProjectConfig, RenderConfig
 from cosmos.constants import InvocationMode
@@ -14,7 +15,7 @@ DBT_EXECUTABLE = "/opt/dbt_venv/bin/dbt"
 
 
 @dag(
-    schedule=None,
+    schedule=CronDataIntervalTimetable("0 0 * * *", timezone="UTC"),
     start_date=datetime(2026, 1, 1, tzinfo=timezone.utc),
     catchup=False,
     tags=["tides"],
@@ -22,8 +23,19 @@ DBT_EXECUTABLE = "/opt/dbt_venv/bin/dbt"
 def tides_pipeline():
     @task
     def extraer_a_bronze() -> str:
-        config = get_current_context()["dag_run"].conf or {}
-        date_utc = config.get("date_utc")
+        context = get_current_context()
+        config = context["dag_run"].conf or {}
+
+        if "date_utc" in config:
+            date_utc = config["date_utc"]
+        else:
+            interval_start = context.get("data_interval_start")
+            if interval_start is None:
+                raise ValueError("Indicá date_utc en formato YYYY-MM-DD.")
+            date_utc = interval_start.astimezone(timezone.utc).date().isoformat()
+
+        print(f"Procesando día UTC: {date_utc}")
+
         try:
             day = date.fromisoformat(date_utc)
         except (TypeError, ValueError) as exc:
