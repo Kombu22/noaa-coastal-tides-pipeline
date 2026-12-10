@@ -1,66 +1,102 @@
 # NOAA Coastal Tides Pipeline
 
-Pipeline de datos de NOAA para comparar el nivel de agua observado con la marea prevista en San Francisco (Golden Gate, `9414290`) y Nueva York (The Battery, `8518750`).
+Comparamos el nivel de agua observado con la marea prevista en San Francisco (Golden Gate, `9414290`) y Nueva York (The Battery, `8518750`). El pipeline guarda los datos de NOAA en Parquet, los carga en PostgreSQL y calcula la cobertura y el desvío por estación y día UTC.
 
-**Estado actual.** Docker Compose levanta el entorno local. El DAG manual `tides_pipeline` ejecuta `warehouse_smoke` con Cosmos y dbt sobre PostgreSQL. La ingesta diaria y las capas Bronze, Silver y Gold forman parte del diseño previsto.
+## Arquitectura y linaje
+
+```mermaid
+flowchart LR
+    NOAA["NOAA CO-OPS"]
+    Bronze["Bronze · Parquet"]
+    subgraph PG["PostgreSQL"]
+        Raw["raw.noaa_tides"]
+        Silver["Silver · silver_noaa_tides"]
+        Gold["Gold · gold_noaa_tides_daily"]
+        Raw -->|"Observaciones y predicciones"| Silver
+        Silver -->|"Pares por timestamp UTC"| Gold
+    end
+    NOAA -->|"JSON por día UTC"| Bronze
+    Bronze -->|"Cuatro archivos por día"| Raw
+```
+
+Airflow orquesta la extracción y la carga con Python. Cosmos arma el grupo `transform` a partir de las dependencias de dbt Core y muestra Silver y Gold como tareas separadas en Airflow. Las consultas de demostración leen la vista Gold en PostgreSQL.
 
 ## Fuente y periodicidad
 
-La API NOAA CO-OPS entrega `water_level` (observaciones) y `predictions` (predicciones). Para ambos productos se solicitarán alturas en metros, timestamps UTC y datum MLLW. Las observaciones tienen resolución de seis minutos y las predicciones se solicitarán con `interval=6`.
+La API NOAA CO-OPS entrega `water_level` (observaciones) y `predictions` (predicciones). Para ambos productos pedimos alturas en metros, timestamps UTC y datum MLLW. Las observaciones llegan cada seis minutos y pedimos predicciones con `interval=6`.
 
-La ingesta prevista corre una vez al día y procesa el último día UTC completo. La fecha también se podrá indicar para reprocesar días históricos. La grilla de cada día va de 00:00 a 23:54 UTC y tiene 288 marcas esperadas por estación y producto. Con cobertura completa, se esperan **1.152 filas de origen por día** y hasta **576 filas comparables por día**. Los conteos reales dependen de la cobertura.
+El DAG `tides_pipeline` está programado a las **00:00 UTC** y procesa el día UTC recién cerrado. La grilla abarca de 00:00 a 23:54 UTC, con 240 marcas esperadas por estación y producto. Con cobertura completa se esperan **960 registros de origen por día** (350.400 en 365 días) y **480 pares comparables por día**. Gold resume el día en **dos filas**, una por estación.
 
-## Linaje previsto
+El DAG permite reprocesar una fecha con `date_utc` y cargar un rango histórico mediante un backfill de Airflow.
 
-```mermaid
-flowchart TD
-    NOAA["NOAA CO-OPS · observaciones y predicciones"] --> EX["Airflow · extracción diaria"]
-    EX --> B["Bronze · Parquet por fecha UTC, estación y producto"]
-    B --> PG["PostgreSQL · tablas de carga"]
-    PG --> S["Silver · dbt valida y cruza por estación y timestamp UTC"]
-    S --> G["Gold · dbt resume desvíos y cobertura por estación y día"]
-```
+## Capas y columnas
 
-| Capa | Grano | Columnas previstas |
+| Capa | Una fila representa | Columnas y claves |
 |---|---|---|
-| Bronze | Una fila de NOAA por estación, producto y timestamp | `station_id`, `product`, `t` (timestamp de origen), `v` (altura de origen), `datum`, `ingested_at_utc`. Se conservan los campos de calidad disponibles en las observaciones. |
-| Silver | Una fila por estación y timestamp UTC de la grilla | `station_id`, `timestamp_utc`, `observed_m`, `predicted_m`, `deviation_m`. El desvío es observado menos previsto y queda nulo si falta alguna altura. |
-| Gold | Una fila por estación y día UTC | `station_id`, `date_utc`, `expected_count`, `observed_count`, `predicted_count`, `paired_count`, `coverage_pct`, `mean_deviation_m`, `mean_absolute_deviation_m`. |
+| Bronze | Un registro de NOAA para una estación, producto y timestamp | `t` (timestamp de origen), `v` (altura de origen), `datum`, `ingested_at_utc` y los campos de calidad que entrega NOAA. `date_utc`, `station_id` y `product` se guardan en la ruta. |
+| Raw | Un registro cargado en PostgreSQL | `station_id`, `product`, `timestamp_utc` y `payload` (JSONB). La clave primaria combina los tres primeros campos. |
+| Silver | Una marca de seis minutos para una estación y un día presente en Raw | `station_id`, `timestamp_utc`, `observed_m`, `predicted_m` y `deviation_m`. |
+| Gold | El resumen de una estación en un día UTC | `station_id`, `date_utc`, `expected_count`, `observed_count`, `predicted_count`, `paired_count`, `coverage_pct`, `mean_deviation_m` y `mean_absolute_deviation_m`. |
 
-La carga usará estación, producto y timestamp UTC para evitar duplicados al reprocesar un día. Silver conservará los huecos de cada serie para que Gold mida cobertura como `paired_count / expected_count × 100`. Las métricas de desvío se calculan sobre pares válidos. Para comparar estaciones se usan los desvíos respecto de su propia predicción, porque MLLW es una referencia local.
+Bronze guarda un `records.parquet` por fecha, estación y producto en `data/bronze/date_utc=YYYY-MM-DD/station_id=<id>/product=<producto>/`. Al reprocesar un día, se vuelven a escribir esos archivos y la carga actualiza en PostgreSQL los registros que comparten la clave primaria.
 
-## Por qué elegimos pandas
+Silver conserva las marcas de la grilla aunque falte una altura. El desvío se calcula como **observado menos previsto** y queda nulo si falta alguno de los dos valores. Gold calcula la cobertura como **pares válidos / marcas esperadas × 100**. El desvío medio conserva el signo e indica cuánto quedó la observación por encima o por debajo de la predicción en promedio. El desvío absoluto medio mide la magnitud promedio de esas diferencias. Como MLLW es una referencia local, comparamos los desvíos de cada estación respecto de su propia predicción.
 
-La ingesta diaria de hasta 1.152 filas cabe en memoria. Está previsto usar pandas para normalizar fechas y alturas y preparar los archivos Parquet. Spark añadiría tiempo de arranque y dependencias para un volumen que podemos procesar en un solo proceso. dbt se encarga del cruce y las agregaciones en SQL. PostgreSQL es el warehouse local y Redshift es el destino final previsto.
+## Decisiones de implementación
+
+La carga diaria cabe en memoria. Usamos pandas y PyArrow para convertir los registros de NOAA en Parquet en un solo proceso. PostgreSQL aplica la clave primaria en la carga y ejecuta las transformaciones SQL de dbt. Airflow y el warehouse corren localmente con Docker Compose.
 
 ## Arranque en Windows
 
-Con Docker Desktop en marcha, desde esta carpeta en PowerShell:
+Con Docker Desktop en marcha, abrí PowerShell en la raíz del repo. Si estás configurando el entorno por primera vez, creá `.env` y completalo con valores locales. Usá letras y números en la contraseña de la base de Airflow porque se incluye en una URL, y valores aleatorios largos y distintos para el secreto JWT y la clave de firma de logs.
 
 ```powershell
-Copy-Item .env.example .env
+if (-not (Test-Path .env)) {
+    Copy-Item .env.example .env
+}
 ```
-
-Completá las variables de `.env` con valores locales distintos. Para las contraseñas usá letras y números, porque la de Airflow se incluye en una URL. Usá valores aleatorios largos y distintos para el secreto JWT y la clave de firma de logs.
 
 ```powershell
 docker compose up -d --build
 docker compose ps -a
-docker compose run --rm dbt debug
-docker compose run --rm dbt build
 ```
 
-Abrí http://localhost:8080. Habilitá el DAG `tides_pipeline` y ejecutalo manualmente. El servicio `airflow-init` debe terminar con código 0. La UI queda vinculada a localhost para esta práctica.
+El servicio `airflow-init` debe terminar con código 0. Abrí [Airflow](http://localhost:8080), habilitá `tides_pipeline` y elegí una ejecución única con esta configuración JSON.
 
-Consultá la vista que escribió dbt:
+```json
+{"date_utc": "2026-12-04"}
+```
+
+En el grafo del DAG, podés seguir `extraer_a_bronze`, `cargar_warehouse` y los modelos Silver y Gold dentro de `transform`. El log de la extracción muestra la fecha procesada, los cuatro Parquet y la cantidad de registros guardados.
+
+Para comprobar el resultado, consultá Gold en PostgreSQL desde la raíz del repo.
 
 ```powershell
-docker compose exec warehouse psql -U tides -d tides -c "select * from dev_tides.warehouse_smoke;"
+docker compose exec -T warehouse psql -U tides -d tides -v ON_ERROR_STOP=1 -c "
+SELECT station_id, date_utc, paired_count, coverage_pct,
+       mean_deviation_m, mean_absolute_deviation_m
+FROM dev_tides.gold_noaa_tides_daily
+WHERE date_utc = DATE '2026-12-04'
+ORDER BY station_id;
+"
 ```
 
-Esperamos una fila con `ready = 1`. Como la CLI y el DAG construyen la misma vista, para comprobar Airflow mirá también que la tarea de Cosmos haya terminado en verde.
+Esperá una fila por estación. En la prueba con datos del 4 de diciembre vimos 240 pares válidos en Nueva York y 238 en San Francisco.
 
-`docker compose down` detiene el entorno y conserva los datos. Si el puerto 8080 está ocupado por la demo, podés detener esa demo o cambiar el puerto del host en `compose.yaml`.
+`docker compose down` detiene los servicios y conserva los datos de PostgreSQL y los Parquet locales.
+
+## Histórico y consultas de demostración
+
+Para la demo pedimos un backfill del **9 de diciembre de 2025 al 8 de diciembre de 2026**, con ambas fechas incluidas. Para repetirlo desde Airflow, elegí **Backfill** al activar `tides_pipeline`, seleccioná el rango a medianoche UTC, limitá a una ejecución activa y elegí omitir las fechas ya procesadas. Dejá la configuración JSON vacía para que cada ejecución use la fecha de su intervalo.
+
+Desde Git Bash, ejecutá [sql/consultas_demo.sql](sql/consultas_demo.sql) para consultar el último día del corte, un mes, seis meses y un año.
+
+```bash
+docker compose exec -T warehouse psql -U tides -d tides \
+  -v ON_ERROR_STOP=1 < sql/consultas_demo.sql
+```
+
+La consulta devuelve ocho filas, una por estación y período. El corte es el 8 de diciembre de 2026. Compará `dias_cargados` con `dias_esperados` para verificar que cada ventana esté cargada. La cobertura del período divide los pares válidos por `240 × días esperados`, por lo que refleja tanto el avance de la carga como los huecos en las series.
 
 ## Tests unitarios
 
@@ -74,9 +110,9 @@ Los tests verifican la grilla UTC y la detección de huecos, duplicados y marcas
 
 ## Archivos
 
-- `compose.yaml` levanta los servicios y define la red y los volúmenes.
-- `Dockerfile` instala Cosmos con Airflow y dbt en un entorno virtual aparte.
-- `dags/tides_pipeline.py` conecta inicio, grupo dbt y fin.
-- `dbt/profiles.yml` configura el warehouse. `dbt/models/warehouse_smoke.sql` prueba que dbt puede escribir ahí.
-
-El primer ejercicio del proyecto es consultar NOAA para un día histórico y revisar marcas de tiempo y alturas. Cuando funcione, agregamos la escritura de Parquet y la carga antes del grupo de dbt.
+- `dags/tides_pipeline.py` programa y conecta las tareas de Airflow.
+- `src/extract_noaa.py` consulta NOAA y `src/write_bronze.py` escribe los Parquet.
+- `src/load_warehouse.py` carga los Parquet en `raw.noaa_tides`.
+- `dbt/models/` contiene la fuente Raw y las vistas Silver y Gold.
+- `compose.yaml` y `Dockerfile` definen el entorno local.
+- `sql/consultas_demo.sql` consulta la cobertura por estación y período.
