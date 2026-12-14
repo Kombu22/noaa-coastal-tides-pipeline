@@ -98,6 +98,34 @@ docker compose exec -T warehouse psql -U tides -d tides \
 
 La consulta devuelve ocho filas, una por estación y período. El corte es el 8 de diciembre de 2026. Compará `dias_cargados` con `dias_esperados` para verificar que cada ventana esté cargada. La cobertura del período divide los pares válidos por `240 × días esperados`, por lo que refleja tanto el avance de la carga como los huecos en las series.
 
+## Ejecutar con Redshift
+
+Completá las variables de Redshift del archivo local `.env` con los datos de la conexión y tu esquema asignado. El host lleva solo el nombre DNS. La imagen de Docker incluye los dos adaptadores de dbt. El target `dev` usa PostgreSQL para el warehouse local y `redshift` usa el esquema asignado para Raw, Silver y Gold.
+
+Probá el target desde Docker antes de activar el DAG.
+
+```bash
+docker compose run --rm --no-deps --build dbt debug --target redshift
+```
+
+Agregá `TIDES_WAREHOUSE_TARGET=redshift` al `.env` y aplicá la configuración con `docker compose up -d --build`. Dispará el DAG para `{"date_utc": "2024-01-15"}`. En Redshift verificá que `noaa_tides` tenga 960 filas para el día y que `gold_noaa_tides_daily` tenga 240 pares por estación. Repetí el DAG para la misma fecha y comprobá los mismos conteos. La carga usa una tabla temporal y un `MERGE` por estación, producto y horario.
+
+```sql
+SELECT station_id, product, COUNT(*) AS registros
+FROM noaa_tides
+WHERE timestamp_utc >= TIMESTAMPTZ '2024-01-15 00:00:00+00'
+  AND timestamp_utc < TIMESTAMPTZ '2024-01-16 00:00:00+00'
+GROUP BY station_id, product
+ORDER BY station_id, product;
+
+SELECT station_id, paired_count, coverage_pct
+FROM gold_noaa_tides_daily
+WHERE date_utc = DATE '2024-01-15'
+ORDER BY station_id;
+```
+
+Para la demo histórica, ejecutá `sql/consultas_demo_redshift.sql` en DBeaver con tu esquema asignado como esquema activo. Los conteos reflejan los días cargados en ese warehouse. Para volver a ejecutar el DAG contra PostgreSQL, usá `TIDES_WAREHOUSE_TARGET=dev` y volvé a aplicar la configuración.
+
 ## Tests unitarios
 
 Desde la raíz del repo, ejecutá:

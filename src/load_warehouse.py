@@ -3,7 +3,9 @@ import csv
 import io
 import json
 import os
+import re
 import subprocess
+from collections.abc import Iterator
 from datetime import date, datetime, timezone
 
 from pyarrow.parquet import ParquetFile
@@ -41,11 +43,7 @@ DO UPDATE SET payload = EXCLUDED.payload;
 """
 
 
-def prepare_batch(day: date) -> tuple[str, int]:
-    buffer = io.StringIO()
-    writer = csv.writer(buffer, lineterminator="\n")
-    count = 0
-
+def bronze_rows(day: date) -> Iterator[tuple[str, str, str, str]]:
     for station_id in STATIONS:
         for product in PRODUCT_KEYS:
             path = (
@@ -71,11 +69,16 @@ def prepare_batch(day: date) -> tuple[str, int]:
 
                 timestamp_utc = timestamp.replace(tzinfo=timezone.utc)
                 payload = {**row, "ingested_at_utc": row["ingested_at_utc"].isoformat()}
-                writer.writerow(
-                    (station_id, product, timestamp_utc.isoformat(), json.dumps(payload))
-                )
-                count += 1
+                yield station_id, product, timestamp_utc.isoformat(), json.dumps(payload)
 
+
+def prepare_batch(day: date) -> tuple[str, int]:
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    count = 0
+    for row in bronze_rows(day):
+        writer.writerow(row)
+        count += 1
     return buffer.getvalue(), count
 
 
@@ -98,15 +101,86 @@ def load_day(day: date) -> int:
     return count
 
 
+def load_redshift_day(day: date) -> int:
+    import redshift_connector
+
+    schema = os.environ["REDSHIFT_SCHEMA"]
+    if not re.fullmatch(r"[a-zA-Z0-9_]+", schema):
+        raise ValueError("REDSHIFT_SCHEMA debe contener solo letras, números o guiones bajos.")
+    table = f'"{schema}".noaa_tides'
+    rows = list(bronze_rows(day))
+    if len({row[:3] for row in rows}) != len(rows):
+        raise ValueError(f"Hay claves duplicadas en Bronze para {day}.")
+
+    with redshift_connector.connect(
+        host=os.environ["REDSHIFT_HOST"],
+        port=int(os.environ.get("REDSHIFT_PORT", "5439")),
+        database=os.environ["REDSHIFT_DB"],
+        user=os.environ["REDSHIFT_USER"],
+        password=os.environ["REDSHIFT_PASSWORD"],
+        ssl=True,
+        sslmode="verify-full",
+        timeout=10,
+    ) as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(f"""
+                CREATE TABLE IF NOT EXISTS {table} (
+                    station_id VARCHAR(16) NOT NULL,
+                    product VARCHAR(32) NOT NULL,
+                    timestamp_utc TIMESTAMPTZ NOT NULL,
+                    payload SUPER NOT NULL
+                )
+            """)
+            cursor.execute("""
+                CREATE TEMP TABLE noaa_batch_text (
+                    station_id VARCHAR(16), product VARCHAR(32),
+                    timestamp_utc VARCHAR(40), payload VARCHAR(65535)
+                )
+            """)
+            for offset in range(0, len(rows), 100):
+                batch = rows[offset : offset + 100]
+                placeholders = ", ".join(["(%s, %s, %s, %s)"] * len(batch))
+                cursor.execute(
+                    "INSERT INTO noaa_batch_text (station_id, product, timestamp_utc, payload) "
+                    f"VALUES {placeholders}",
+                    tuple(value for row in batch for value in row),
+                )
+            cursor.execute("""
+                CREATE TEMP TABLE noaa_batch AS
+                SELECT station_id, product, CAST(timestamp_utc AS TIMESTAMPTZ) AS timestamp_utc,
+                       JSON_PARSE(payload) AS payload
+                FROM noaa_batch_text
+            """)
+            cursor.execute(f"""
+                MERGE INTO {table}
+                USING noaa_batch AS batch
+                ON noaa_tides.station_id = batch.station_id
+                   AND noaa_tides.product = batch.product
+                   AND noaa_tides.timestamp_utc = batch.timestamp_utc
+                WHEN MATCHED THEN UPDATE SET payload = batch.payload
+                WHEN NOT MATCHED THEN
+                    INSERT (station_id, product, timestamp_utc, payload)
+                    VALUES (batch.station_id, batch.product, batch.timestamp_utc, batch.payload)
+            """)
+        connection.commit()
+    return len(rows)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Carga un día de Bronze en PostgreSQL.")
     parser.add_argument("date", metavar="YYYY-MM-DD", type=date.fromisoformat)
+    parser.add_argument("--target", choices=("dev", "redshift"), default="dev")
     parser.add_argument(
         "--direct",
         action="store_true",
         help="Conecta al servicio warehouse desde la red de Docker.",
     )
     args = parser.parse_args()
+
+    if args.target == "redshift":
+        count = load_redshift_day(args.date)
+        print(f"{count} registros procesados en Redshift para {args.date} UTC.")
+        return
 
     if args.direct:
         count = load_day(args.date)

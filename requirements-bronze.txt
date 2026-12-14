@@ -1,2 +1,3 @@
 pandas
 pyarrow
+redshift-connector>=2.1,<3

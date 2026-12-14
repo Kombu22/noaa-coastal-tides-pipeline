@@ -2,6 +2,8 @@ version: 2
 
 sources:
   - name: raw
-    schema: raw
+    schema: "{{ target.schema if target.type == 'redshift' else 'raw' }}"
+    quoting:
+      schema: true
     tables:
       - name: noaa_tides
