@@ -1,9 +1,20 @@
 name: noaa-coastal-tides-pipeline
 
+x-redshift-env: &redshift-env
+  REDSHIFT_HOST: ${REDSHIFT_HOST:-}
+  REDSHIFT_PORT: ${REDSHIFT_PORT:-5439}
+  REDSHIFT_DB: ${REDSHIFT_DB:-}
+  REDSHIFT_USER: ${REDSHIFT_USER:-}
+  REDSHIFT_PASSWORD: ${REDSHIFT_PASSWORD:-}
+  DBT_ENV_SECRET_REDSHIFT_PASSWORD: ${REDSHIFT_PASSWORD:-}
+  REDSHIFT_SCHEMA: ${REDSHIFT_SCHEMA:-}
+
 x-airflow: &airflow
   build: .
   image: noaa-coastal-tides-airflow:3.4.0
   environment: &airflow-env
+    <<: *redshift-env
+    TIDES_WAREHOUSE_TARGET: ${TIDES_WAREHOUSE_TARGET:-dev}
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
     AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
     AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: 'true'
@@ -88,6 +99,7 @@ services:
     entrypoint: ["/opt/dbt_venv/bin/dbt"]
     working_dir: /opt/airflow/dbt
     environment:
+      <<: *redshift-env
       DBT_PROFILES_DIR: /opt/airflow/dbt
       WAREHOUSE_PASSWORD: ${WAREHOUSE_PASSWORD}
     depends_on:

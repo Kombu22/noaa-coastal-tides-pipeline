@@ -3,7 +3,11 @@ with raw_tides as (
         station_id,
         product,
         timestamp_utc,
+        {% if target.type == 'redshift' %}
+        nullif(trim(payload.v::varchar), '')::numeric(18, 6) as height_m
+        {% else %}
         nullif(trim(payload ->> 'v'), '')::numeric as height_m
+        {% endif %}
     from {{ source('raw', 'noaa_tides') }}
 ),
 
@@ -14,6 +18,30 @@ station_days as (
     from raw_tides
 ),
 
+{% if target.type == 'redshift' %}
+digits as (
+    select 0 as n union all select 1 union all select 2 union all select 3
+    union all select 4 union all select 5 union all select 6 union all select 7
+    union all select 8 union all select 9
+),
+
+slots as (
+    select ones.n + 10 * tens.n + 100 * hundreds.n as slot
+    from digits as ones
+    cross join digits as tens
+    cross join digits as hundreds
+    where ones.n + 10 * tens.n + 100 * hundreds.n < 240
+),
+
+time_grid as (
+    select
+        station_days.station_id,
+        dateadd(minute, 6 * slots.slot, station_days.midnight_utc)
+            at time zone 'UTC' as timestamp_utc
+    from station_days
+    cross join slots
+)
+{% else %}
 time_grid as (
     select
         station_days.station_id,
@@ -25,6 +53,7 @@ time_grid as (
         interval '6 minutes'
     ) as marks(mark_utc)
 )
+{% endif %}
 
 select
     time_grid.station_id,

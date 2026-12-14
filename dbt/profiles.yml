@@ -10,3 +10,15 @@ tides:
       password: "{{ env_var('WAREHOUSE_PASSWORD') }}"
       schema: dev_tides
       threads: 1
+    redshift:
+      type: redshift
+      method: database
+      host: "{{ env_var('REDSHIFT_HOST') }}"
+      port: "{{ env_var('REDSHIFT_PORT', '5439') | int }}"
+      dbname: "{{ env_var('REDSHIFT_DB') }}"
+      user: "{{ env_var('REDSHIFT_USER') }}"
+      password: "{{ env_var('DBT_ENV_SECRET_REDSHIFT_PASSWORD') }}"
+      schema: "{{ env_var('REDSHIFT_SCHEMA') }}"
+      sslmode: verify-full
+      connect_timeout: 10
+      threads: 1

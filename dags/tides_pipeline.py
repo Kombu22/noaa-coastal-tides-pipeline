@@ -1,4 +1,5 @@
 from datetime import date, datetime, timezone
+from os import getenv
 from pathlib import Path
 from subprocess import run
 from sys import executable
@@ -12,6 +13,7 @@ from cosmos.constants import InvocationMode
 SCRIPTS = Path("/opt/airflow/src")
 DBT_PROJECT = Path("/opt/airflow/dbt")
 DBT_EXECUTABLE = "/opt/dbt_venv/bin/dbt"
+WAREHOUSE_TARGET = getenv("TIDES_WAREHOUSE_TARGET", "dev")
 
 
 @dag(
@@ -19,6 +21,7 @@ DBT_EXECUTABLE = "/opt/dbt_venv/bin/dbt"
     start_date=datetime(2026, 1, 1, tzinfo=timezone.utc),
     catchup=False,
     tags=["tides"],
+    **({"max_active_runs": 1} if WAREHOUSE_TARGET == "redshift" else {}),
 )
 def tides_pipeline():
     @task
@@ -49,7 +52,10 @@ def tides_pipeline():
     @task
     def cargar_warehouse(date_utc: str) -> None:
         run(
-            [executable, str(SCRIPTS / "load_warehouse.py"), date_utc, "--direct"],
+            [
+                executable, str(SCRIPTS / "load_warehouse.py"), date_utc,
+                "--direct", "--target", WAREHOUSE_TARGET,
+            ],
             check=True,
         )
 
@@ -59,7 +65,7 @@ def tides_pipeline():
         project_config=ProjectConfig(DBT_PROJECT),
         profile_config=ProfileConfig(
             profile_name="tides",
-            target_name="dev",
+            target_name=WAREHOUSE_TARGET,
             profiles_yml_filepath=DBT_PROJECT / "profiles.yml",
         ),
         execution_config=ExecutionConfig(dbt_executable_path=DBT_EXECUTABLE),
