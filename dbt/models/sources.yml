@@ -7,3 +7,4 @@ sources:
       schema: true
     tables:
       - name: noaa_tides
+      - name: open_meteo

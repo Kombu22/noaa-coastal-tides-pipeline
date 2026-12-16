@@ -1,0 +1,26 @@
+version: 2
+
+models:
+  - name: dim_stations
+    description: Una fila por estacion NOAA. Se relaciona con Silver y Gold por station_id.
+    columns:
+      - name: station_id
+        data_tests: [not_null, unique]
+      - name: station_name
+        data_tests: [not_null]
+      - name: city
+        description: Ciudad de referencia definida en el extractor.
+        data_tests: [not_null]
+      - name: state_code
+        data_tests: [not_null]
+      - name: coast
+        description: Clasificacion local del proyecto.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['Este', 'Oeste']
+      - name: latitude
+        data_tests: [not_null]
+      - name: longitude
+        data_tests: [not_null]

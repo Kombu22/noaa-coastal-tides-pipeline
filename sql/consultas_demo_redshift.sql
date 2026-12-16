@@ -17,8 +17,7 @@ rangos AS (
     FROM corte
 ),
 estaciones AS (
-    SELECT '8518750' AS station_id
-    UNION ALL SELECT '9414290'
+    SELECT station_id FROM dim_stations
 )
 SELECT r.periodo, e.station_id,
        r.desde, DATEADD(day, -1, r.hasta_exclusivo)::date AS hasta,

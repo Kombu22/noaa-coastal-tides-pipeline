@@ -8,3 +8,10 @@ quoting:
 models:
   tides:
     +materialized: view
+seeds:
+  tides:
+    noaa_stations:
+      +column_types:
+        station_id: varchar(16)
+        latitude: decimal(10,7)
+        longitude: decimal(10,7)
