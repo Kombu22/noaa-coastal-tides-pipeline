@@ -24,6 +24,10 @@ flowchart LR
     Seed -->|dbt| Dim["dim_stations"]
     Dim -->|station_id| Demo["Consultas de cobertura"]
     Gold -->|Métricas| Demo
+    Seed -->|Coordenadas| Clima["Open-Meteo"]
+    Clima -->|JSON horario| MeteoBronze["Bronze · Parquet diario"]
+    MeteoBronze --> MeteoRaw["Raw · open_meteo"]
+    MeteoRaw --> MeteoSilver["Silver · silver_weather_hourly"]
     NOAA -->|"JSON por día UTC"| Bronze
     Bronze -->|"Doce archivos por día"| Raw
 ```
@@ -177,6 +181,38 @@ from gold_noaa_tides_daily g
 left join dim_stations s on s.station_id = g.station_id
 where g.date_utc = date '2024-01-15'
 order by g.station_id;
+```
+
+## Meteorología horaria
+
+Airflow procesa las mareas y el clima en paralelo para el mismo día UTC.
+La rama meteorológica lee las coordenadas del CSV de estaciones y consulta
+[Open-Meteo](https://open-meteo.com/) en una sola solicitud. Son datos de
+modelos meteorológicos, con 24 horas por estación y 144 filas por día.
+Para fechas de menos de cinco días de antigüedad usa Forecast API y para
+las anteriores usa Historical Forecast API. Al reprocesar un día puede cambiar
+la fuente o el valor. La carga actualiza la misma clave y conserva la fuente
+actual en `model_source`. Datos de Open-Meteo bajo [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+Bronze escribe `data/bronze/open_meteo/date_utc=YYYY-MM-DD/records.parquet`.
+Raw guarda el producto `hourly` en `open_meteo`. La vista de dbt
+`silver_weather_hourly` conserva los valores faltantes como nulos.
+El test de dbt valida 24 horas distintas por estación y día presente,
+marcas a la hora exacta y valores no negativos de viento y precipitación.
+Gold sigue calculando únicamente las métricas de mareas.
+
+Para verificar la carga con el esquema de dbt activo, reemplazá la fecha
+por el día procesado. Se esperan seis filas de 24 horas cada una.
+
+```sql
+select station_id, count(*) as horas, count(temperature_c) as temperaturas,
+       count(pressure_msl_hpa) as presiones, count(wind_speed_kmh) as vientos,
+       count(precipitation_mm) as precipitaciones
+from silver_weather_hourly
+where timestamp_utc >= timestamptz '2024-01-15 00:00:00+00'
+  and timestamp_utc < timestamptz '2024-01-16 00:00:00+00'
+group by station_id
+order by station_id;
 ```
 
 ## Archivos

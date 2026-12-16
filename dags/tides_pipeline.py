@@ -1,4 +1,4 @@
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from os import getenv
 from pathlib import Path
 from subprocess import run
@@ -25,7 +25,7 @@ WAREHOUSE_TARGET = getenv("TIDES_WAREHOUSE_TARGET", "dev")
 )
 def tides_pipeline():
     @task
-    def extraer_a_bronze() -> str:
+    def resolver_fecha() -> str:
         context = get_current_context()
         config = context["dag_run"].conf or {}
 
@@ -46,43 +46,58 @@ def tides_pipeline():
         if day.isoformat() != date_utc:
             raise ValueError("Indicá date_utc en formato YYYY-MM-DD.")
 
-        run([executable, str(SCRIPTS / "write_bronze.py"), date_utc], check=True)
         return date_utc
 
     @task
-    def cargar_warehouse(date_utc: str) -> None:
+    def extraer_a_bronze(date_utc: str) -> str:
+        run([executable, str(SCRIPTS / "write_bronze.py"), date_utc], check=True)
+        return date_utc
+
+    @task(retries=2, retry_delay=timedelta(minutes=2))
+    def extraer_clima(date_utc: str) -> str:
+        run([executable, str(SCRIPTS / "write_weather.py"), date_utc], check=True)
+        return date_utc
+
+    @task
+    def cargar_warehouse(date_utc: str, weather: bool = False) -> None:
         run(
             [
                 executable, str(SCRIPTS / "load_warehouse.py"), date_utc,
                 "--direct", "--target", WAREHOUSE_TARGET,
+                *(["--weather"] if weather else []),
             ],
             check=True,
         )
 
     start = EmptyOperator(task_id="start")
-    transform = DbtTaskGroup(
-        group_id="transform",
-        project_config=ProjectConfig(DBT_PROJECT),
-        profile_config=ProfileConfig(
-            profile_name="tides",
-            target_name=WAREHOUSE_TARGET,
-            profiles_yml_filepath=DBT_PROJECT / "profiles.yml",
-        ),
-        execution_config=ExecutionConfig(dbt_executable_path=DBT_EXECUTABLE),
-        operator_args={"install_deps": False},
-        render_config=RenderConfig(
-            select=["+gold_noaa_tides_daily"],
-            dbt_executable_path=DBT_EXECUTABLE,
-            invocation_mode=InvocationMode.SUBPROCESS,
-            dbt_deps=False,
-        ),
-    )
+
+    def dbt_group(group_id, model):
+        return DbtTaskGroup(
+            group_id=group_id,
+            project_config=ProjectConfig(DBT_PROJECT),
+            profile_config=ProfileConfig(
+                profile_name="tides",
+                target_name=WAREHOUSE_TARGET,
+                profiles_yml_filepath=DBT_PROJECT / "profiles.yml",
+            ),
+            execution_config=ExecutionConfig(dbt_executable_path=DBT_EXECUTABLE),
+            operator_args={"install_deps": False},
+            render_config=RenderConfig(
+                select=[model],
+                dbt_executable_path=DBT_EXECUTABLE,
+                invocation_mode=InvocationMode.SUBPROCESS,
+                dbt_deps=False,
+            ),
+        )
+
     end = EmptyOperator(task_id="end")
 
-    day = extraer_a_bronze()
-    load = cargar_warehouse(day)
+    day = resolver_fecha()
+    load = cargar_warehouse(extraer_a_bronze(day))
+    weather = cargar_warehouse.override(task_id="cargar_clima")(extraer_clima(day), weather=True)
     start >> day
-    load >> transform >> end
+    load >> dbt_group("transform", "+gold_noaa_tides_daily") >> end
+    weather >> dbt_group("transform_clima", "silver_weather_hourly") >> end
 
 
 tides_pipeline()
