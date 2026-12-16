@@ -1,6 +1,11 @@
 # NOAA Coastal Tides Pipeline
 
-Comparamos el nivel de agua observado con la marea prevista en San Francisco (Golden Gate, `9414290`) y Nueva York (The Battery, `8518750`). El pipeline guarda los datos de NOAA en Parquet, los carga en PostgreSQL y calcula la cobertura y el desvío por estación y día UTC.
+Comparamos el nivel de agua observado con la marea prevista en seis estaciones de NOAA. El pipeline guarda los datos en Parquet, los carga en PostgreSQL o Redshift y calcula la cobertura y el desvío por estación y día UTC.
+
+| Costa | Estaciones NOAA |
+|---|---|
+| Oeste | San Francisco (`9414290`), San Diego (`9410170`), Seattle (`9447130`) |
+| Este | Nueva York, The Battery (`8518750`), Boston (`8443970`), Miami, Virginia Key (`8723214`) |
 
 ## Arquitectura y linaje
 
@@ -8,15 +13,19 @@ Comparamos el nivel de agua observado con la marea prevista en San Francisco (Go
 flowchart LR
     NOAA["NOAA CO-OPS"]
     Bronze["Bronze · Parquet"]
-    subgraph PG["PostgreSQL"]
-        Raw["raw.noaa_tides"]
+    subgraph PG["PostgreSQL o Redshift"]
+        Raw["Raw · noaa_tides"]
         Silver["Silver · silver_noaa_tides"]
         Gold["Gold · gold_noaa_tides_daily"]
         Raw -->|"Observaciones y predicciones"| Silver
         Silver -->|"Pares por timestamp UTC"| Gold
     end
+    NOAA -->|Metadatos| Seed["CSV de estaciones"]
+    Seed -->|dbt| Dim["dim_stations"]
+    Dim -->|station_id| Demo["Consultas de cobertura"]
+    Gold -->|Métricas| Demo
     NOAA -->|"JSON por día UTC"| Bronze
-    Bronze -->|"Cuatro archivos por día"| Raw
+    Bronze -->|"Doce archivos por día"| Raw
 ```
 
 Airflow orquesta la extracción y la carga con Python. Cosmos arma el grupo `transform` a partir de las dependencias de dbt Core y muestra Silver y Gold como tareas separadas en Airflow. Las consultas de demostración leen la vista Gold en PostgreSQL.
@@ -25,7 +34,7 @@ Airflow orquesta la extracción y la carga con Python. Cosmos arma el grupo `tra
 
 La API NOAA CO-OPS entrega `water_level` (observaciones) y `predictions` (predicciones). Para ambos productos pedimos alturas en metros, timestamps UTC y datum MLLW. Las observaciones llegan cada seis minutos y pedimos predicciones con `interval=6`.
 
-El DAG `tides_pipeline` está programado a las **00:00 UTC** y procesa el día UTC recién cerrado. La grilla abarca de 00:00 a 23:54 UTC, con 240 marcas esperadas por estación y producto. Con cobertura completa se esperan **960 registros de origen por día** (350.400 en 365 días) y **480 pares comparables por día**. Gold resume el día en **dos filas**, una por estación.
+El DAG `tides_pipeline` está programado a las **00:00 UTC** y procesa el día UTC recién cerrado. La grilla abarca de 00:00 a 23:54 UTC, con 240 marcas esperadas por estación y producto. Con cobertura completa se esperan **2.880 registros de origen por día** (1.051.200 en 365 días) y **1.440 pares comparables por día**. Gold resume el día en **seis filas**, una por estación.
 
 El DAG permite reprocesar una fecha con `date_utc` y cargar un rango histórico mediante un backfill de Airflow.
 
@@ -67,7 +76,7 @@ El servicio `airflow-init` debe terminar con código 0. Abrí [Airflow](http://l
 {"date_utc": "2026-12-04"}
 ```
 
-En el grafo del DAG, podés seguir `extraer_a_bronze`, `cargar_warehouse` y los modelos Silver y Gold dentro de `transform`. El log de la extracción muestra la fecha procesada, los cuatro Parquet y la cantidad de registros guardados.
+En el grafo del DAG, podés seguir `extraer_a_bronze`, `cargar_warehouse` y los modelos Silver y Gold dentro de `transform`. El log de la extracción muestra la fecha procesada, los doce Parquet y la cantidad de registros guardados.
 
 Para comprobar el resultado, consultá Gold en PostgreSQL desde la raíz del repo.
 
@@ -87,7 +96,11 @@ Esperá una fila por estación. En la prueba con datos del 4 de diciembre vimos 
 
 ## Histórico y consultas de demostración
 
-Para la demo pedimos un backfill del **9 de diciembre de 2025 al 8 de diciembre de 2026**, con ambas fechas incluidas. Para repetirlo desde Airflow, elegí **Backfill** al activar `tides_pipeline`, seleccioná el rango a medianoche UTC, limitá a una ejecución activa y elegí omitir las fechas ya procesadas. Dejá la configuración JSON vacía para que cada ejecución use la fecha de su intervalo.
+Antes de ejecutar las consultas, construí la [dimensión de estaciones](#dimensión-de-estaciones) en el destino elegido. Para PostgreSQL local ejecutá `docker compose run --rm dbt build --target dev --select +dim_stations`.
+
+El histórico original cubre San Francisco y Nueva York. Agregar estaciones a la dimensión no completa las fechas anteriores. Para incorporar las cuatro nuevas a días ya procesados, volvé a ejecutar el DAG para esas fechas incluyendo las ejecuciones exitosas. La carga requiere los doce archivos de cada día, por lo que hay que repetir también la extracción. Una estación con cero días cargados indica falta de carga en esa ventana.
+
+Para la demo original pedimos un backfill del **9 de diciembre de 2025 al 8 de diciembre de 2026**, con ambas fechas incluidas. Para repetirlo desde Airflow, elegí **Backfill** al activar `tides_pipeline`, seleccioná el rango a medianoche UTC, limitá a una ejecución activa y elegí omitir las fechas ya procesadas. Dejá la configuración JSON vacía para que cada ejecución use la fecha de su intervalo.
 
 Desde Git Bash, ejecutá [sql/consultas_demo.sql](sql/consultas_demo.sql) para consultar el último día del corte, un mes, seis meses y un año.
 
@@ -96,7 +109,7 @@ docker compose exec -T warehouse psql -U tides -d tides \
   -v ON_ERROR_STOP=1 < sql/consultas_demo.sql
 ```
 
-La consulta devuelve ocho filas, una por estación y período. El corte es el 8 de diciembre de 2026. Compará `dias_cargados` con `dias_esperados` para verificar que cada ventana esté cargada. La cobertura del período divide los pares válidos por `240 × días esperados`, por lo que refleja tanto el avance de la carga como los huecos en las series.
+La consulta devuelve 24 filas, una por estación y período. El corte es el 8 de diciembre de 2026. Compará `dias_cargados` con `dias_esperados` para verificar que cada ventana esté cargada. La cobertura del período divide los pares válidos por `240 × días esperados`, por lo que refleja tanto el avance de la carga como los huecos en las series.
 
 ## Ejecutar con Redshift
 
@@ -108,7 +121,7 @@ Probá el target desde Docker antes de activar el DAG.
 docker compose run --rm --no-deps --build dbt debug --target redshift
 ```
 
-Agregá `TIDES_WAREHOUSE_TARGET=redshift` al `.env` y aplicá la configuración con `docker compose up -d --build`. Dispará el DAG para `{"date_utc": "2024-01-15"}`. En Redshift verificá que `noaa_tides` tenga 960 filas para el día y que `gold_noaa_tides_daily` tenga 240 pares por estación. Repetí el DAG para la misma fecha y comprobá los mismos conteos. La carga usa una tabla temporal y un `MERGE` por estación, producto y horario.
+Agregá `TIDES_WAREHOUSE_TARGET=redshift` al `.env` y aplicá la configuración con `docker compose up -d --build`. Dispará el DAG para `{"date_utc": "2024-01-15"}`. En Redshift verificá que `noaa_tides` tenga 2.880 filas para el día y que `gold_noaa_tides_daily` tenga 240 pares por estación. Repetí el DAG para la misma fecha y comprobá los mismos conteos. La carga usa una tabla temporal y un `MERGE` por estación, producto y horario.
 
 ```sql
 SELECT station_id, product, COUNT(*) AS registros
@@ -135,6 +148,36 @@ python -m unittest discover -s tests -v
 ```
 
 Los tests verifican la grilla UTC y la detección de huecos, duplicados y marcas fuera de la grilla con datos de prueba. No requieren Docker, credenciales, dependencias externas ni acceso a NOAA. GitHub Actions ejecuta el mismo comando en cada pull request.
+
+## Dimensión de estaciones
+
+`dim_stations` tiene una fila por `station_id`. El nombre oficial, el estado y
+las coordenadas vienen de [NOAA Metadata API](https://api.tidesandcurrents.noaa.gov/mdapi/prod/).
+La ciudad y la costa son etiquetas del proyecto. Por ejemplo, The Battery es
+la estación de Nueva York.
+
+El CSV versionado en `dbt/seeds/noaa_stations.csv` permite construir la tabla
+sin consultar NOAA en cada ejecución del DAG. Para actualizar los metadatos
+ejecutar `python src/refresh_stations.py` y revisar los cambios del CSV.
+Para la primera carga o después de actualizar el CSV, ejecutar desde la raíz
+del proyecto con Docker activo y las credenciales de Redshift en el entorno.
+
+```bash
+docker compose run --rm --no-deps dbt build --target redshift --select +dim_stations
+```
+
+Para PostgreSQL local usar el destino `dev` con el servicio `warehouse` activo.
+Con el esquema de dbt seleccionado, esta consulta muestra los nombres junto
+con los resultados diarios y permite detectar estaciones sin metadatos.
+
+```sql
+select g.date_utc, g.station_id, s.station_name, s.city, s.coast,
+       g.paired_count, g.coverage_pct
+from gold_noaa_tides_daily g
+left join dim_stations s on s.station_id = g.station_id
+where g.date_utc = date '2024-01-15'
+order by g.station_id;
+```
 
 ## Archivos
 

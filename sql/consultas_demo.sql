@@ -12,7 +12,7 @@ rangos AS (
     FROM ventanas
 ),
 estaciones(station_id) AS (
-    VALUES ('8518750'), ('9414290')
+    SELECT station_id FROM dev_tides.dim_stations
 )
 SELECT r.periodo, e.station_id,
        r.desde, r.hasta_exclusivo - 1 AS hasta,

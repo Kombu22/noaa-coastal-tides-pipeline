@@ -9,6 +9,10 @@ ENDPOINT = "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter"
 STATIONS = {
     "9414290": "San Francisco",
     "8518750": "Nueva York",
+    "9410170": "San Diego",
+    "9447130": "Seattle",
+    "8443970": "Boston",
+    "8723214": "Miami",
 }
 PRODUCT_KEYS = {
     "water_level": "data",
