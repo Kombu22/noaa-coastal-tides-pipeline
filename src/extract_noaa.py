@@ -7,6 +7,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
+if __package__:
+    from .api_runtime import api_timeout, medir_tiempo
+else:
+    from api_runtime import api_timeout, medir_tiempo
+
 ENDPOINT = "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter"
 STATIONS = {
     "9414290": "San Francisco",
@@ -22,6 +27,7 @@ PRODUCT_KEYS = {
 }
 
 
+@medir_tiempo
 def fetch_product(day: date, station_id: str, product: str) -> list[dict]:
     """Consulta la API de NOAA para una estacion y una fecha determinada.
 
@@ -48,7 +54,7 @@ def fetch_product(day: date, station_id: str, product: str) -> list[dict]:
     url = f"{ENDPOINT}?{urlencode(params)}"
 
     try:
-        with urlopen(url, timeout=30) as response:
+        with urlopen(url, timeout=api_timeout(30)) as response:
             payload = json.load(response)
     except HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace").strip()

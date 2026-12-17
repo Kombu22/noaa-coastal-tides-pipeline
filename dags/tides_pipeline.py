@@ -1,14 +1,14 @@
 """DAG que procesa diariamente las mareas y el clima de las estaciones."""
 
 from datetime import date, datetime, timedelta, timezone
-from os import getenv
+from os import environ, getenv
 from pathlib import Path
 from subprocess import run
 from sys import executable
 
 from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.timetables.interval import CronDataIntervalTimetable
-from airflow.sdk import dag, get_current_context, task
+from airflow.sdk import Variable, dag, get_current_context, task
 from cosmos import DbtTaskGroup, ExecutionConfig, ProfileConfig, ProjectConfig, RenderConfig
 from cosmos.constants import InvocationMode
 
@@ -18,15 +18,25 @@ DBT_EXECUTABLE = "/opt/dbt_venv/bin/dbt"
 WAREHOUSE_TARGET = getenv("TIDES_WAREHOUSE_TARGET", "dev")
 
 
+def ejecutar_extraccion(script, date_utc, variable, default):
+    """Lee el timeout al ejecutar la tarea y se lo pasa solo al script de esa fuente."""
+    timeout = Variable.get(variable, default=str(default))
+    run(
+        [executable, str(SCRIPTS / script), date_utc],
+        env={**environ, "TIDES_API_TIMEOUT_SECONDS": str(timeout)},
+        check=True,
+    )
+
+
 @dag(
     schedule=CronDataIntervalTimetable("0 0 * * *", timezone="UTC"),
     start_date=datetime(2026, 1, 1, tzinfo=timezone.utc),
     catchup=False,
     tags=["tides"],
-    **({"max_active_runs": 1} if WAREHOUSE_TARGET == "redshift" else {}),
+    **({"max_active_runs": 1, "max_active_tasks": 1} if WAREHOUSE_TARGET == "redshift" else {}),
 )
 def tides_pipeline():
-    """Ejecuta las dos cargas en paralelo y cuando terminan corre los modelos de dbt."""
+    """Procesa las dos fuentes y corre dbt una vez que terminan las cargas."""
 
     @task
     def resolver_fecha() -> str:
@@ -56,13 +66,13 @@ def tides_pipeline():
     @task
     def extraer_a_bronze(date_utc: str) -> str:
         """Guarda las mareas en Bronze y devuelve la fecha para la carga."""
-        run([executable, str(SCRIPTS / "write_bronze.py"), date_utc], check=True)
+        ejecutar_extraccion("write_bronze.py", date_utc, "noaa_timeout_seconds", 30)
         return date_utc
 
     @task(retries=2, retry_delay=timedelta(minutes=2))
     def extraer_clima(date_utc: str) -> str:
         """Guarda los datos del clima en Bronze y devuelve la fecha para la carga."""
-        run([executable, str(SCRIPTS / "write_weather.py"), date_utc], check=True)
+        ejecutar_extraccion("write_weather.py", date_utc, "weather_timeout_seconds", 90)
         return date_utc
 
     @task
@@ -90,7 +100,11 @@ def tides_pipeline():
                 profiles_yml_filepath=DBT_PROJECT / "profiles.yml",
             ),
             execution_config=ExecutionConfig(dbt_executable_path=DBT_EXECUTABLE),
-            operator_args={"install_deps": False},
+            operator_args={
+                "install_deps": False,
+                **({"retries": 1, "retry_delay": timedelta(seconds=30)}
+                   if WAREHOUSE_TARGET == "redshift" else {}),
+            },
             render_config=RenderConfig(
                 select=[model],
                 dbt_executable_path=DBT_EXECUTABLE,

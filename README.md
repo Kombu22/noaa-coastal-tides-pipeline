@@ -147,6 +147,70 @@ ORDER BY station_id;
 
 Para la demo histórica, ejecutá `sql/consultas_demo_redshift.sql` en DBeaver con tu esquema asignado como esquema activo. Los conteos reflejan los días cargados en ese warehouse. Para volver a ejecutar el DAG contra PostgreSQL, usá `TIDES_WAREHOUSE_TARGET=dev` y volvé a aplicar la configuración.
 
+## Comandos cortos con Make
+
+Desde la raíz del repo, con el entorno virtual activo, se puede instalar GNU Make
+en Windows y Ruff con `python -m pip install gnumake==4.4.1 ruff==0.14.10`.
+Los comandos de Docker Compose siguen funcionando sin Make.
+
+| Comando | Qué hace |
+|---|---|
+| `make up` | Levanta los servicios con `docker compose up -d`. |
+| `make status` | Muestra los servicios, incluido el estado de la inicialización. |
+| `make health` | Consulta la API local, la base de Airflow, el scheduler, el procesador de DAG y el estado de `tides_pipeline`. |
+| `make demo` | Dispara una ejecución real para el 15/01/2024 UTC e imprime el enlace a Airflow. Escribe en el destino configurado. |
+| `make demo-status` | Muestra el estado de las tareas de la última demo iniciada desde esta carpeta. |
+| `make bronze` | Cuenta archivos y filas del día de prueba con los metadatos de Parquet. Requiere PyArrow local. |
+| `make secrets` | Revisa los commits alcanzables desde HEAD con Gitleaks instalado en el PATH. |
+| `make test` y `make lint` | Ejecutan los tests unitarios y Ruff por separado. |
+| `make validate` | Ejecuta ambos controles y valida la configuración de Compose usando el archivo local `.env`. No ejecuta el DAG. |
+| `make down` | Detiene y elimina los contenedores sin borrar los volúmenes. |
+
+### Ejecución de ejemplo
+
+Con la imagen construida, el entorno configurado y las dependencias de
+`requirements-bronze.txt` instaladas localmente, ejecutá `make up` y `make health`.
+Si Airflow aún está iniciando, repetí el segundo comando. Verificá el destino antes
+de ejecutar `make demo`. Esta opción reemplaza el disparo manual en la interfaz.
+Usa la API local de Airflow en el puerto 8080 y guarda el ID en `.demo-run-id`,
+excluido de Git. Si hay una ejecución activa o en cola, esperá a que termine.
+
+Consultá el avance con `make demo-status`. Una vez completadas las extracciones,
+`make bronze` debería mostrar 12 archivos de mareas y uno de clima. El conteo
+local puede incluir archivos de ejecuciones anteriores del mismo día. Verificá
+el resultado final en el warehouse con `sql/analisis_mareas_clima.sql`.
+
+### Concurrencia en Redshift
+
+Al reconstruir vistas en paralelo vimos un error transitorio de Redshift
+(`cache lookup failed for relation`). Para reducir el riesgo de superposición,
+con este destino Airflow limita el DAG a una corrida y una tarea activa a la vez.
+Las tareas de dbt tienen un reintento tras 30 segundos. Esto aumenta el tiempo
+de ejecución, pero evita reconstrucciones simultáneas dentro del DAG.
+En PostgreSQL las dos ramas pueden ejecutarse en paralelo.
+
+## Tiempos de espera y duración de las consultas
+
+Para cambiar el tiempo de espera de una API sin editar el DAG, creá o editá
+estas variables en **Airflow → Admin → Variables**. Usá un número entero de
+1 a 300 segundos. Si una variable no existe, se usa el valor de la tabla.
+
+| Variable | Segundos | Tarea |
+|---|---:|---|
+| `noaa_timeout_seconds` | 30 | `extraer_a_bronze` |
+| `weather_timeout_seconds` | 90 | `extraer_clima` |
+
+Cada tarea consulta su variable cuando empieza y pasa el valor a su propio
+script mediante `TIDES_API_TIMEOUT_SECONDS`. El límite se aplica a la espera
+de red de cada consulta, no a la duración total de la tarea. Un valor inválido
+frena la extracción. Si ejecutás el script fuera de Airflow podés usar la misma
+variable de entorno.
+
+El decorador `@medir_tiempo` registra cuánto tarda cada llamada a
+`fetch_product` de NOAA y a `fetch` de Open-Meteo, incluso si falla.
+En los logs de Airflow se ven el nombre de la función y los segundos que tardó.
+Los errores se propagan para que Airflow aplique los reintentos configurados.
+
 ## Tests unitarios
 
 Desde la raíz del repo, ejecutá:
@@ -189,7 +253,7 @@ order by g.station_id;
 
 ## Meteorología horaria
 
-Airflow procesa las mareas y el clima en paralelo para el mismo día UTC.
+Airflow procesa las mareas y el clima para el mismo día UTC.
 La rama meteorológica lee las coordenadas del CSV de estaciones y consulta
 [Open-Meteo](https://open-meteo.com/) en una sola solicitud. Son datos de
 modelos meteorológicos, con 24 horas por estación y 144 filas por día.
@@ -282,6 +346,9 @@ Si se publicó un secreto real, revocalo o rotalo antes de corregir el historial
 
 | Ruta | Responsabilidad |
 |---|---|
+| `Makefile` | Agrupa los comandos de Docker Compose y las validaciones locales. |
+| `src/demo.py`, `tests/test_demo.py` | Ejecutan y prueban el seguimiento de la demo por ID de corrida. |
+| `src/api_runtime.py`, `tests/test_api_runtime.py` | Configuran y prueban los tiempos de espera y el registro de duración de las consultas. |
 | `compose.yaml`, `Dockerfile`, `requirements-bronze.txt` | Definen los servicios, la imagen de Airflow con dbt y las dependencias de ingesta. |
 | `.env.example`, `.gitignore`, `.dockerignore` | Plantilla de configuración y exclusiones de Git y del contexto de construcción. |
 | `dags/tides_pipeline.py` | Resuelve el día UTC, coordina las dos fuentes y ejecuta el grupo de dbt con Cosmos. |

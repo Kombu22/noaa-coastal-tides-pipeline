@@ -10,6 +10,11 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
+if __package__:
+    from .api_runtime import api_timeout, medir_tiempo
+else:
+    from api_runtime import api_timeout, medir_tiempo
+
 ROOT = Path(__file__).resolve().parents[1]
 SEED = ROOT / "dbt/seeds/noaa_stations.csv"
 UNITS = {"temperature_2m": "°C", "pressure_msl": "hPa",
@@ -57,6 +62,7 @@ def normalize(day, sites, responses, source):
     return rows
 
 
+@medir_tiempo
 def fetch(day):
     """Consulta el clima de todas las estaciones para una fecha y devuelve los datos por hora."""
     sites = stations()
@@ -67,7 +73,7 @@ def fetch(day):
               "start_date": day, "end_date": day, "timezone": "UTC",
               "hourly": ",".join(UNITS)}
     url = f"https://{source}.open-meteo.com/v1/forecast?{urlencode(params, safe=',')}"
-    with urlopen(url, timeout=90) as response:
+    with urlopen(url, timeout=api_timeout(90)) as response:
         data = json.load(response)
     return normalize(day, sites, data if isinstance(data, list) else [data], source)
 
