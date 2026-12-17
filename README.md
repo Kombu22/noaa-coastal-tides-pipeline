@@ -254,11 +254,51 @@ carga conjunta, la segunda consulta puede devolver pocas filas o ninguna.
 Revisá los tamaños de ambos grupos antes de comparar. El resultado describe
 una asociación y puede variar según la temporada.
 
+## Controles en cada pull request
+
+GitHub Actions ejecuta tres trabajos independientes en cada PR. El resultado se ve en la pestaña **Checks**.
+
+| Trabajo | Qué verifica |
+|---|---|
+| `unit-tests` | Ejecuta los tests de Python sin credenciales, Docker ni acceso a las APIs. |
+| `lint` | Ruff 0.14.10 detecta, entre otros problemas, imports sin usar y nombres indefinidos. En `src` y `dags` exige docstrings de módulos y funciones públicas, comprueba que tengan contenido y que su primera línea termine en punto. Los tests también pasan por el linter, sin la exigencia de docstrings. |
+| `secret-scan` | Gitleaks 8.28.0 examina los commits alcanzables desde el HEAD de la revisión, oculta los valores detectados y falla si hay hallazgos. El workflow verifica el SHA-256 del binario descargado. |
+
+Para reproducir los controles desde la raíz con el entorno virtual activo y
+[Gitleaks 8.28.0](https://github.com/gitleaks/gitleaks/releases/tag/v8.28.0) en el PATH:
+
+```bash
+python -m pip install ruff==0.14.10
+python -m unittest discover -s tests -v
+ruff check src dags tests
+gitleaks git --redact --no-banner --log-opts="HEAD" .
+```
+
+El escaneo de Git revisa el historial confirmado. Antes del commit revisá también
+`git diff --cached` y mantené las credenciales en el archivo local `.env`.
+Si se publicó un secreto real, revocalo o rotalo antes de corregir el historial.
+
 ## Archivos
 
-- `dags/tides_pipeline.py` programa y conecta las tareas de Airflow.
-- `src/extract_noaa.py` consulta NOAA y `src/write_bronze.py` escribe los Parquet.
-- `src/load_warehouse.py` carga los Parquet en `raw.noaa_tides`.
-- `dbt/models/` contiene la fuente Raw y las vistas Silver y Gold.
-- `compose.yaml` y `Dockerfile` definen el entorno local.
-- `sql/consultas_demo.sql` consulta la cobertura por estación y período.
+| Ruta | Responsabilidad |
+|---|---|
+| `compose.yaml`, `Dockerfile`, `requirements-bronze.txt` | Definen los servicios, la imagen de Airflow con dbt y las dependencias de ingesta. |
+| `.env.example`, `.gitignore`, `.dockerignore` | Plantilla de configuración y exclusiones de Git y del contexto de construcción. |
+| `dags/tides_pipeline.py` | Resuelve el día UTC, coordina las dos fuentes y ejecuta el grupo de dbt con Cosmos. |
+| `src/extract_noaa.py` | Consulta las series y permite comparar su cobertura con la grilla esperada. |
+| `src/write_bronze.py`, `src/write_weather.py` | Escriben las particiones de NOAA y Open-Meteo, respectivamente. |
+| `src/refresh_stations.py`, `dbt/seeds/noaa_stations.csv` | Actualizan y conservan el catálogo de coordenadas que comparten la extracción y dbt. |
+| `src/load_warehouse.py` | Carga ambas fuentes en Raw mediante COPY y ON CONFLICT en PostgreSQL o MERGE en Redshift. |
+| `dbt/dbt_project.yml`, `dbt/profiles.yml`, `dbt/models/sources.yml` | Configuran los modelos, los destinos y las dos tablas de origen. |
+| `dbt/models/dimensions/dim_stations.sql` y su YAML | Construyen la tabla de estaciones y definen los controles de sus columnas. |
+| `dbt/models/silver/silver_noaa_tides.sql` | Alinea alturas observadas y previstas sobre la grilla de seis minutos. |
+| `dbt/models/silver/silver_weather_hourly.sql`, `dbt/macros/weather_value.sql` | Extraen las variables horarias del JSON con la sintaxis de cada motor. |
+| `dbt/models/gold/gold_noaa_tides_daily.sql` | Calcula cobertura y desvíos por estación y día. |
+| `dbt/models/gold/gold_tides_weather_daily.sql` | Integra las métricas diarias con el clima y la dimensión de estaciones. |
+| `dbt/models/warehouse_smoke.sql` | Comprueba la creación de una vista mínima de prueba. |
+| `dbt/tests/weather_hourly_grid.sql`, `dbt/tests/gold_tides_weather_quality.sql` | Controlan la grilla horaria y la unicidad y coherencia del resumen diario dentro del DAG. |
+| `sql/consultas_demo.sql`, `sql/consultas_demo_redshift.sql` | Comparan ventanas de cobertura en PostgreSQL y Redshift, respectivamente. |
+| `sql/analisis_mareas_clima.sql` | Consulta el detalle diario y compara grupos según viento y presión. |
+| `tests/test_extract_noaa.py`, `tests/test_refresh_stations.py` | Prueban la cobertura de mareas y la actualización del catálogo. |
+| `tests/test_weather.py`, `tests/test_gold_weather.py` | Prueban la validación de la API meteorológica y el cruce diario con datos incompletos. |
+| `ruff.toml`, `.github/workflows/tests.yml` | Definen las reglas de lint y los tres controles de CI. |

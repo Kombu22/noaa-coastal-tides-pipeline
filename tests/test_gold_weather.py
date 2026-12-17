@@ -1,4 +1,4 @@
-"""Exercise the dbt SELECT on fixtures using SQLite's UTC date function."""
+"""Prueba el cruce de mareas y clima en SQLite adaptando la fecha UTC del modelo de dbt."""
 import sqlite3
 import unittest
 from pathlib import Path

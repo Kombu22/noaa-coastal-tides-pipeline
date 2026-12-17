@@ -1,4 +1,5 @@
-"""Refresh the dbt seed from NOAA station metadata."""
+"""Actualiza el CSV con los datos de las estaciones de NOAA."""
+
 import csv
 import json
 from pathlib import Path
@@ -11,7 +12,7 @@ else:
 
 BASE = "https://api.tidesandcurrents.noaa.gov/mdapi/prod/webapi/stations"
 SEED = Path(__file__).resolve().parents[1] / "dbt/seeds/noaa_stations.csv"
-# Local classification for the sites in this project.
+# La costa la agregue para poder comparar las estaciones de cada lado de Estados Unidos.
 COAST = {
     "9414290": "Oeste", "9410170": "Oeste", "9447130": "Oeste",
     "8518750": "Este", "8443970": "Este", "8723214": "Este",
@@ -19,11 +20,16 @@ COAST = {
 
 
 def fetch_station(station_id):
+    """Consulta la API de NOAA y devuelve los datos de la estacion segun su ID."""
     with urlopen(f"{BASE}/{station_id}.json", timeout=30) as response:
         return json.load(response)["stations"]
 
 
 def refresh(path=SEED, fetch=fetch_station):
+    """Valida los datos y las coordenadas de las estaciones antes de actualizar el CSV.
+
+    En los tests le paso otra funcion en fetch para probar la carga sin consultar la API.
+    """
     rows = []
     for station_id, city in STATIONS.items():
         station, = fetch(station_id)

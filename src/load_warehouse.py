@@ -1,3 +1,5 @@
+"""Carga los datos de los archivos Parquet en PostgreSQL o Redshift."""
+
 import argparse
 import csv
 import io
@@ -44,6 +46,11 @@ DO UPDATE SET payload = EXCLUDED.payload;
 
 
 def bronze_rows(day: date) -> Iterator[tuple[str, str, str, str]]:
+    """Lee los archivos de mareas de una fecha y devuelve los registros para la carga.
+
+    Valida que cada estacion tenga datos de los dos productos y que los horarios
+    correspondan al dia que se esta procesando.
+    """
     for station_id in STATIONS:
         for product in PRODUCT_KEYS:
             path = (
@@ -73,6 +80,7 @@ def bronze_rows(day: date) -> Iterator[tuple[str, str, str, str]]:
 
 
 def weather_rows(day: date):
+    """Valida que haya un registro de clima por estacion y hora y devuelve los datos para la carga."""
     path = BRONZE_ROOT / "open_meteo" / f"date_utc={day}" / "records.parquet"
     expected = {(station, f"{day}T{hour:02}:00") for station in STATIONS for hour in range(24)}
     with ParquetFile(path) as parquet:
@@ -88,6 +96,7 @@ def weather_rows(day: date):
 
 
 def prepare_batch(day: date, weather=False) -> tuple[str, int]:
+    """Arma el CSV para el COPY de PostgreSQL y devuelve el contenido y la cantidad de registros."""
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator="\n")
     count = 0
@@ -98,6 +107,7 @@ def prepare_batch(day: date, weather=False) -> tuple[str, int]:
 
 
 def load_day(day: date, weather=False) -> int:
+    """Carga los datos del dia en PostgreSQL y devuelve la cantidad de registros procesados."""
     import psycopg
 
     table = "open_meteo" if weather else "noaa_tides"
@@ -118,6 +128,11 @@ def load_day(day: date, weather=False) -> int:
 
 
 def load_redshift_day(day: date, weather=False) -> int:
+    """Carga los datos en Redshift y devuelve la cantidad de registros procesados.
+
+    Si vuelvo a correr el mismo dia, el MERGE actualiza los registros que ya existen.
+    Para identificarlos uso la estacion, el producto y la fecha con la hora en UTC.
+    """
     import redshift_connector
 
     schema = os.environ["REDSHIFT_SCHEMA"]
@@ -184,6 +199,7 @@ def load_redshift_day(day: date, weather=False) -> int:
 
 
 def main() -> None:
+    """Carga las mareas o el clima de la fecha indicada en la base seleccionada."""
     parser = argparse.ArgumentParser(description="Carga un día de Bronze en PostgreSQL.")
     parser.add_argument("date", metavar="YYYY-MM-DD", type=date.fromisoformat)
     parser.add_argument("--weather", action="store_true")

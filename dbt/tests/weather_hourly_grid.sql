@@ -1,4 +1,4 @@
--- Each station-day must contain exactly one row per UTC hour.
+-- Valida que cada estacion tenga un registro por hora y que el viento y la lluvia no sean negativos.
 select station_id, date_trunc('day', timestamp_utc at time zone 'UTC') as day_utc
 from {{ ref('silver_weather_hourly') }}
 group by 1, 2

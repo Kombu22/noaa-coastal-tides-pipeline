@@ -1,4 +1,4 @@
--- Ejecutar con el esquema asignado seleccionado como esquema activo.
+-- Antes de correr la consulta, seleccionar el esquema asignado en Redshift.
 WITH corte AS (
     SELECT DATE '2026-12-09' AS hasta_exclusivo
 ),

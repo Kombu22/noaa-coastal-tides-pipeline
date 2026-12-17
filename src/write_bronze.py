@@ -1,3 +1,5 @@
+"""Guarda las mareas en archivos Parquet separados por fecha, estacion y producto."""
+
 import argparse
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -11,6 +13,11 @@ BRONZE_ROOT = Path(__file__).resolve().parents[1] / "data" / "bronze"
 
 
 def write_product(day: date, station_id: str, product: str) -> tuple[Path, int]:
+    """Guarda los datos de NOAA y devuelve la ruta del Parquet y la cantidad de registros.
+
+    Primero escribo en un archivo temporal para que, si falla la escritura,
+    no se pierda el archivo que ya tenia para esa fecha.
+    """
     rows = fetch_product(day, station_id, product)
     if not rows:
         raise RuntimeError(f"{day} / {station_id} / {product}: NOAA no devolvió filas.")
@@ -41,6 +48,7 @@ def write_product(day: date, station_id: str, product: str) -> tuple[Path, int]:
 
 
 def main() -> None:
+    """Recorre las estaciones y muestra cuantos registros se guardaron para el dia indicado."""
     parser = argparse.ArgumentParser(description="Guarda un día de NOAA en Bronze.")
     parser.add_argument("date", metavar="YYYY-MM-DD", help="Día UTC a procesar")
     args = parser.parse_args()

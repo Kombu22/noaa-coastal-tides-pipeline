@@ -1,5 +1,5 @@
 -- Usar el esquema de dbt como esquema activo en Redshift o PostgreSQL.
--- 1. Control diario. No descartar las estaciones sin clima.
+-- 1. Muestra las mareas del dia aunque falten datos del clima.
 select date_utc, station_id, city, coast, paired_count, coverage_pct,
        weather_hours, complete_weather_hours,
        round(mean_absolute_deviation_m * 100, 2) as desvio_absoluto_cm,
@@ -8,8 +8,8 @@ from gold_tides_weather_daily
 where date_utc = date '2024-01-15'
 order by coast, city;
 
--- 2. Dentro de cada estacion, comparar dias completos con mas o menos viento
--- y presion respecto de su propia media en el periodo.
+-- 2. Para cada estacion comparo el desvio de los dias con viento por encima del promedio
+-- con el de los demas dias. Hago lo mismo con la presion y uso solo dias completos.
 with days as (
     select station_id, city, date_utc, mean_absolute_deviation_m * 100 as mae_cm,
            mean_wind_kmh, mean_pressure_hpa,

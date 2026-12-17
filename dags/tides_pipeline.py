@@ -1,3 +1,5 @@
+"""DAG que procesa diariamente las mareas y el clima de las estaciones."""
+
 from datetime import date, datetime, timedelta, timezone
 from os import getenv
 from pathlib import Path
@@ -24,8 +26,11 @@ WAREHOUSE_TARGET = getenv("TIDES_WAREHOUSE_TARGET", "dev")
     **({"max_active_runs": 1} if WAREHOUSE_TARGET == "redshift" else {}),
 )
 def tides_pipeline():
+    """Ejecuta las dos cargas en paralelo y cuando terminan corre los modelos de dbt."""
+
     @task
     def resolver_fecha() -> str:
+        """Usa la fecha que se pasa a mano o el inicio del intervalo de Airflow en UTC."""
         context = get_current_context()
         config = context["dag_run"].conf or {}
 
@@ -50,16 +55,19 @@ def tides_pipeline():
 
     @task
     def extraer_a_bronze(date_utc: str) -> str:
+        """Guarda las mareas en Bronze y devuelve la fecha para la carga."""
         run([executable, str(SCRIPTS / "write_bronze.py"), date_utc], check=True)
         return date_utc
 
     @task(retries=2, retry_delay=timedelta(minutes=2))
     def extraer_clima(date_utc: str) -> str:
+        """Guarda los datos del clima en Bronze y devuelve la fecha para la carga."""
         run([executable, str(SCRIPTS / "write_weather.py"), date_utc], check=True)
         return date_utc
 
     @task
     def cargar_warehouse(date_utc: str, weather: bool = False) -> None:
+        """Carga las mareas o el clima en la base configurada para el DAG."""
         run(
             [
                 executable, str(SCRIPTS / "load_warehouse.py"), date_utc,
@@ -72,6 +80,7 @@ def tides_pipeline():
     start = EmptyOperator(task_id="start")
 
     def dbt_group(group_id, model):
+        """Agrupa los modelos de dbt y sus tests para ejecutarlos desde Airflow."""
         return DbtTaskGroup(
             group_id=group_id,
             project_config=ProjectConfig(DBT_PROJECT),
