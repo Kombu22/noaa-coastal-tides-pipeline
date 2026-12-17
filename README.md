@@ -10,7 +10,7 @@ Comparamos el nivel de agua observado con la marea prevista en seis estaciones d
 ## Arquitectura y linaje
 
 ```mermaid
-flowchart LR
+flowchart TD
     NOAA["NOAA CO-OPS"]
     Bronze["Bronze · Parquet"]
     subgraph PG["PostgreSQL o Redshift"]
@@ -28,11 +28,15 @@ flowchart LR
     Clima -->|JSON horario| MeteoBronze["Bronze · Parquet diario"]
     MeteoBronze --> MeteoRaw["Raw · open_meteo"]
     MeteoRaw --> MeteoSilver["Silver · silver_weather_hourly"]
+    Gold -->|Día UTC y estación| Integrated["Gold · gold_tides_weather_daily"]
+    Dim -->|Ciudad y costa| Integrated
+    MeteoSilver -->|Resumen de 24 horas| Integrated
+    Integrated --> Analysis["Desvío según viento y presión"]
     NOAA -->|"JSON por día UTC"| Bronze
     Bronze -->|"Doce archivos por día"| Raw
 ```
 
-Airflow orquesta la extracción y la carga con Python. Cosmos arma el grupo `transform` a partir de las dependencias de dbt Core y muestra Silver y Gold como tareas separadas en Airflow. Las consultas de demostración leen la vista Gold en PostgreSQL.
+Airflow orquesta la extracción y la carga con Python. Cosmos arma el grupo `transform` a partir de las dependencias de dbt Core y muestra Silver y Gold como tareas separadas en Airflow. El grupo también carga el CSV de estaciones y valida la dimensión antes de crear el Gold integrado en el destino elegido.
 
 ## Fuente y periodicidad
 
@@ -57,7 +61,7 @@ Silver conserva las marcas de la grilla aunque falte una altura. El desvío se c
 
 ## Decisiones de implementación
 
-La carga diaria cabe en memoria. Usamos pandas y PyArrow para convertir los registros de NOAA en Parquet en un solo proceso. PostgreSQL aplica la clave primaria en la carga y ejecuta las transformaciones SQL de dbt. Airflow y el warehouse corren localmente con Docker Compose.
+La carga diaria cabe en memoria. Usamos pandas y PyArrow para convertir los registros de NOAA en Parquet en un solo proceso. Airflow corre localmente con Docker Compose. PostgreSQL local aplica una clave primaria y Redshift usa MERGE. dbt ejecuta las transformaciones SQL en el destino elegido.
 
 ## Arranque en Windows
 
@@ -100,7 +104,7 @@ Esperá una fila por estación. En la prueba con datos del 4 de diciembre vimos 
 
 ## Histórico y consultas de demostración
 
-Antes de ejecutar las consultas, construí la [dimensión de estaciones](#dimensión-de-estaciones) en el destino elegido. Para PostgreSQL local ejecutá `docker compose run --rm dbt build --target dev --select +dim_stations`.
+El DAG ya construye la [dimensión de estaciones](#dimensión-de-estaciones). Si necesitás crearla por separado, usá el destino correspondiente. Para PostgreSQL local ejecutá `docker compose run --rm dbt build --target dev --select +dim_stations`.
 
 El histórico original cubre San Francisco y Nueva York. Agregar estaciones a la dimensión no completa las fechas anteriores. Para incorporar las cuatro nuevas a días ya procesados, volvé a ejecutar el DAG para esas fechas incluyendo las ejecuciones exitosas. La carga requiere los doce archivos de cada día, por lo que hay que repetir también la extracción. Una estación con cero días cargados indica falta de carga en esa ventana.
 
@@ -151,7 +155,7 @@ Desde la raíz del repo, ejecutá:
 python -m unittest discover -s tests -v
 ```
 
-Los tests verifican la grilla UTC y la detección de huecos, duplicados y marcas fuera de la grilla con datos de prueba. No requieren Docker, credenciales, dependencias externas ni acceso a NOAA. GitHub Actions ejecuta el mismo comando en cada pull request.
+Los tests verifican la grilla UTC, los metadatos, las respuestas meteorológicas y el cruce diario con casos de prueba. Para el SQL local se usa SQLite con fechas UTC adaptadas. El DAG ejecuta los controles dbt en el warehouse. No requieren Docker, credenciales, dependencias externas ni acceso a NOAA. GitHub Actions ejecuta el mismo comando en cada pull request.
 
 ## Dimensión de estaciones
 
@@ -163,7 +167,7 @@ la estación de Nueva York.
 El CSV versionado en `dbt/seeds/noaa_stations.csv` permite construir la tabla
 sin consultar NOAA en cada ejecución del DAG. Para actualizar los metadatos
 ejecutar `python src/refresh_stations.py` y revisar los cambios del CSV.
-Para la primera carga o después de actualizar el CSV, ejecutar desde la raíz
+Para construir solo la dimensión después de actualizar el CSV, ejecutar desde la raíz
 del proyecto con Docker activo y las credenciales de Redshift en el entorno.
 
 ```bash
@@ -199,7 +203,7 @@ Raw guarda el producto `hourly` en `open_meteo`. La vista de dbt
 `silver_weather_hourly` conserva los valores faltantes como nulos.
 El test de dbt valida 24 horas distintas por estación y día presente,
 marcas a la hora exacta y valores no negativos de viento y precipitación.
-Gold sigue calculando únicamente las métricas de mareas.
+El Gold original de mareas se conserva como entrada del análisis integrado.
 
 Para verificar la carga con el esquema de dbt activo, reemplazá la fecha
 por el día procesado. Se esperan seis filas de 24 horas cada una.
@@ -214,6 +218,41 @@ where timestamp_utc >= timestamptz '2024-01-15 00:00:00+00'
 group by station_id
 order by station_id;
 ```
+
+## ¿Cómo varía el desvío de las mareas según el viento y la presión?
+
+La vista `gold_tides_weather_daily` conserva una fila por estación y día UTC de
+`gold_noaa_tides_daily`. Primero resume el clima horario y luego une los datos
+por `station_id` y `date_utc`. La dimensión aporta ciudad y costa. Si falta
+el clima de todo un día, las mareas se conservan y los contadores de horas valen cero.
+
+| Columna | Interpretación |
+|---|---|
+| `weather_hours`, `complete_weather_hours` | Horas recibidas y horas con las cuatro variables disponibles |
+| `mean_temperature_c`, `mean_pressure_hpa`, `mean_wind_kmh` | Medias diarias de temperatura a 2 m, presión a nivel del mar y viento a 10 m |
+| `total_precipitation_mm` | Suma de las precipitaciones horarias del día |
+| `mean_absolute_deviation_m` | Distancia media entre nivel observado y previsto, en metros |
+
+Cada métrica meteorológica requiere 24 valores de esa variable. Por ejemplo,
+si falta una medición de lluvia, el total queda en NULL y la media de viento
+se puede calcular si sus 24 valores están presentes.
+
+El DAG espera las dos cargas Raw antes de ejecutar el grupo de Cosmos.
+Para reconstruir los modelos a partir de las tablas Raw ya cargadas, ejecutá
+`docker compose run --rm --no-deps dbt build --target redshift --select +gold_tides_weather_daily`.
+Para PostgreSQL usá el target `dev` con el warehouse iniciado.
+
+Ejecutá [las dos consultas](sql/analisis_mareas_clima.sql) con el esquema de dbt activo.
+La primera permite revisar el 15 de enero de 2024. La segunda compara, dentro
+de cada estación, el desvío absoluto medio en centímetros en días por encima
+de su promedio de viento o presión frente a los días iguales o inferiores.
+Cada día pesa lo mismo. Solo entran días con 240 pares y 24 horas completas
+entre el 9 de diciembre de 2025 y el 8 de diciembre de 2026.
+
+El histórico original de dos estaciones carece de clima. Hasta completar la
+carga conjunta, la segunda consulta puede devolver pocas filas o ninguna.
+Revisá los tamaños de ambos grupos antes de comparar. El resultado describe
+una asociación y puede variar según la temporada.
 
 ## Archivos
 

@@ -96,8 +96,7 @@ def tides_pipeline():
     load = cargar_warehouse(extraer_a_bronze(day))
     weather = cargar_warehouse.override(task_id="cargar_clima")(extraer_clima(day), weather=True)
     start >> day
-    load >> dbt_group("transform", "+gold_noaa_tides_daily") >> end
-    weather >> dbt_group("transform_clima", "silver_weather_hourly") >> end
+    [load, weather] >> dbt_group("transform", "+gold_tides_weather_daily") >> end
 
 
 tides_pipeline()
