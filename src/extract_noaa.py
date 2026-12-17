@@ -1,9 +1,16 @@
+"""Consulta las mareas de NOAA y compara los horarios de las dos series."""
+
 import argparse
 import json
 from datetime import date, datetime, time, timedelta
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import urlopen
+
+if __package__:
+    from .api_runtime import api_timeout, medir_tiempo
+else:
+    from api_runtime import api_timeout, medir_tiempo
 
 ENDPOINT = "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter"
 STATIONS = {
@@ -20,7 +27,13 @@ PRODUCT_KEYS = {
 }
 
 
+@medir_tiempo
 def fetch_product(day: date, station_id: str, product: str) -> list[dict]:
+    """Consulta la API de NOAA para una estacion y una fecha determinada.
+
+    Segun el producto, devuelve las alturas observadas o las predicciones en metros.
+    Si falla la consulta, el error indica la fecha, la estacion y el producto.
+    """
     noaa_day = day.strftime("%Y%m%d")
     params = {
         "station": station_id,
@@ -31,7 +44,7 @@ def fetch_product(day: date, station_id: str, product: str) -> list[dict]:
         "units": "metric",
         "datum": "MLLW",
         "format": "json",
-        "application": "itba-noaa-coastal-tides",
+        "application": "noaa-coastal-tides-pipeline",
     }
 
     if product == "predictions":
@@ -41,7 +54,7 @@ def fetch_product(day: date, station_id: str, product: str) -> list[dict]:
     url = f"{ENDPOINT}?{urlencode(params)}"
 
     try:
-        with urlopen(url, timeout=30) as response:
+        with urlopen(url, timeout=api_timeout(30)) as response:
             payload = json.load(response)
     except HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace").strip()
@@ -67,6 +80,7 @@ def fetch_product(day: date, station_id: str, product: str) -> list[dict]:
 
 
 def expected_timestamps(day: date) -> set[str]:
+    """Genera los 240 horarios del dia UTC, uno cada 6 minutos."""
     midnight = datetime.combine(day, time.min)
     return {
         (midnight + timedelta(minutes=minute)).strftime("%Y-%m-%d %H:%M")
@@ -75,6 +89,7 @@ def expected_timestamps(day: date) -> set[str]:
 
 
 def summarize(product: str, rows: list[dict], expected: set[str]) -> set[str]:
+    """Muestra los horarios faltantes, repetidos o fuera de la grilla y devuelve los validos."""
     timestamps = {row["t"] for row in rows}
     missing = expected - timestamps
     outside_grid = timestamps - expected
@@ -93,6 +108,7 @@ def summarize(product: str, rows: list[dict], expected: set[str]) -> set[str]:
 
 
 def main() -> None:
+    """Compara los horarios de las observaciones y predicciones de una estacion."""
     parser = argparse.ArgumentParser(description="Consulta mareas diarias de NOAA.")
     parser.add_argument("date", metavar="YYYY-MM-DD", help="Día UTC a consultar")
     parser.add_argument("station_id", choices=STATIONS, help="Estación NOAA")

@@ -1,4 +1,5 @@
-"""Open-Meteo hourly model data for the NOAA station coordinates."""
+"""Consulta Open-Meteo con las coordenadas de las estaciones de NOAA."""
+
 import argparse
 import csv
 import json
@@ -9,6 +10,11 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
+if __package__:
+    from .api_runtime import api_timeout, medir_tiempo
+else:
+    from api_runtime import api_timeout, medir_tiempo
+
 ROOT = Path(__file__).resolve().parents[1]
 SEED = ROOT / "dbt/seeds/noaa_stations.csv"
 UNITS = {"temperature_2m": "°C", "pressure_msl": "hPa",
@@ -16,6 +22,7 @@ UNITS = {"temperature_2m": "°C", "pressure_msl": "hPa",
 
 
 def stations():
+    """Lee las estaciones del CSV y valida que haya datos y que no se repitan los ID."""
     with SEED.open(encoding="utf-8") as file:
         sites = list(csv.DictReader(file))
     if not sites or len({s["station_id"] for s in sites}) != len(sites):
@@ -24,6 +31,11 @@ def stations():
 
 
 def normalize(day, sites, responses, source):
+    """Recibe los datos de Open-Meteo y devuelve los registros por estacion y hora.
+
+    Valida las coordenadas, los horarios y las unidades. Si falta un dato lo deja
+    en nulo, pero si una variable no tiene datos en todo el dia, frena la carga.
+    """
     times = [f"{day}T{hour:02}:00" for hour in range(24)]
     rows = []
     for index, (site, result) in enumerate(zip(sites, responses, strict=True)):
@@ -50,7 +62,9 @@ def normalize(day, sites, responses, source):
     return rows
 
 
+@medir_tiempo
 def fetch(day):
+    """Consulta el clima de todas las estaciones para una fecha y devuelve los datos por hora."""
     sites = stations()
     age = (datetime.now(timezone.utc).date() - day).days
     source = "api" if age < 5 else "historical-forecast-api"
@@ -59,12 +73,13 @@ def fetch(day):
               "start_date": day, "end_date": day, "timezone": "UTC",
               "hourly": ",".join(UNITS)}
     url = f"https://{source}.open-meteo.com/v1/forecast?{urlencode(params, safe=',')}"
-    with urlopen(url, timeout=90) as response:
+    with urlopen(url, timeout=api_timeout(90)) as response:
         data = json.load(response)
     return normalize(day, sites, data if isinstance(data, list) else [data], source)
 
 
 def write(day, root=ROOT / "data/bronze"):
+    """Guarda los datos del clima en un Parquet y reemplaza el anterior si ya existia."""
     import pyarrow as pa
     import pyarrow.parquet as pq
 
